@@ -1,0 +1,692 @@
+name: ZAP Security Assessment
+
+# Manual trigger only: Actions tab -> "ZAP Security Assessment" -> Run workflow
+on:
+  push:
+    paths: ['.github/workflows/zap-assessment.yml']   # editing + committing this file starts a run
+  workflow_dispatch:
+    inputs:
+      target_mode:
+        description: "url = scan the public URL below | juice-shop = scan a deliberately vulnerable lab app started inside this runner (no permission issues)"
+        type: choice
+        options: [url, juice-shop]
+        default: url
+      target:
+        description: "Target URL (used only when target_mode = url)"
+        type: string
+        default: "http://www.itsecgames.com"
+      authorized:
+        description: "I have permission to test this target (see TARGET_AUTHORIZATION.md)"
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
+      scan_type:
+        description: "full = spider + AJAX spider + active scan | baseline = spider + passive only"
+        type: choice
+        options: [full, baseline]
+        default: full
+      desktop_screenshots:
+        description: "Also launch the ZAP desktop GUI under Xvfb and screenshot it (Part 1 / 3.1 / 3.2). Experimental."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # ===== EDIT THESE, then commit: a commit to this file starts the scan (no Run-workflow button needed) =====
+  CFG_TARGET_MODE: "juice-shop"            # juice-shop (safe lab, default) | url
+  CFG_TARGET: "http://www.itsecgames.com"  # used only when CFG_TARGET_MODE is url
+  CFG_AUTHORIZED: "no"                     # set to "yes" ONLY if you have permission to test CFG_TARGET
+  CFG_SCAN_TYPE: "full"                    # full | baseline
+  CFG_DESKTOP: "false"                     # true = also screenshot the ZAP desktop GUI (experimental)
+  # =====================================================================================================
+  ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+  ZAP_DESKTOP_VERSION: "2.17.0"
+
+jobs:
+  assess:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Load settings (form inputs on manual run, CFG_* values on commit)
+        env:
+          IN_MODE: ${{ inputs.target_mode }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_AUTH: ${{ inputs.authorized }}
+          IN_SCAN: ${{ inputs.scan_type }}
+          IN_DESKTOP: ${{ inputs.desktop_screenshots }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            { echo "TARGET_MODE=$IN_MODE"; echo "TARGET_URL=$IN_TARGET"; echo "AUTHORIZED=$IN_AUTH"; echo "SCAN_TYPE=$IN_SCAN"; echo "DESKTOP=$IN_DESKTOP"; } >> "$GITHUB_ENV"
+          else
+            { echo "TARGET_MODE=$CFG_TARGET_MODE"; echo "TARGET_URL=$CFG_TARGET"; echo "AUTHORIZED=$CFG_AUTHORIZED"; echo "SCAN_TYPE=$CFG_SCAN_TYPE"; echo "DESKTOP=$CFG_DESKTOP"; } >> "$GITHUB_ENV"
+          fi
+
+      - name: Write helper scripts
+        run: |
+          mkdir -p scripts evidence zap-out
+          cat > scripts/manual_checks.py <<'PY1EOF'
+          #!/usr/bin/env python3
+          """Light, non-intrusive manual security checks (Assignment Part 3.4).
+
+          Usage: manual_checks.py <target-url> <evidence-dir>
+          Writes: manual-checks.json / manual-checks.md / manual-checks.html
+          Only a handful of ordinary GET/HEAD/OPTIONS requests are sent. No exploitation is attempted.
+          """
+          import datetime
+          import html
+          import http.client
+          import json
+          import re
+          import socket
+          import ssl
+          import sys
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse
+
+          UA = "Mozilla/5.0 (X11; Linux x86_64) ZAP-Assessment-ManualChecks/1.0 (educational coursework)"
+          TIMEOUT = 15
+          MAX_BODY = 400_000
+
+          results = []  # {id, title, status, detail}
+
+
+          def add(cid, title, status, detail=""):
+              results.append({"id": cid, "title": title, "status": status, "detail": detail})
+
+
+          def fetch(url, method="GET"):
+              """One request, no redirect following. Returns dict (status, headers, body) or {error}."""
+              u = urlparse(url)
+              port = u.port or (443 if u.scheme == "https" else 80)
+              path = (u.path or "/") + (("?" + u.query) if u.query else "")
+              for verify in (True, False):
+                  try:
+                      if u.scheme == "https":
+                          ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+                          conn = http.client.HTTPSConnection(u.hostname, port, timeout=TIMEOUT, context=ctx)
+                      else:
+                          conn = http.client.HTTPConnection(u.hostname, port, timeout=TIMEOUT)
+                      conn.request(method, path, headers={"User-Agent": UA, "Accept": "*/*"})
+                      r = conn.getresponse()
+                      body = b"" if method in ("HEAD", "OPTIONS", "TRACE") else r.read(MAX_BODY)
+                      out = {"status": r.status, "headers": r.getheaders(), "body": body,
+                             "cert_unverified": not verify}
+                      conn.close()
+                      return out
+                  except ssl.SSLError as e:
+                      if not verify or u.scheme != "https":
+                          return {"error": f"SSL error: {e}"}
+                  except Exception as e:  # noqa: BLE001
+                      return {"error": f"{type(e).__name__}: {e}"}
+              return {"error": "unreachable"}
+
+
+          def hget(headers, name):
+              return [v for k, v in headers if k.lower() == name.lower()]
+
+
+          def follow(url, limit=5):
+              chain, cur = [], url
+              for _ in range(limit + 1):
+                  r = fetch(cur)
+                  if "error" in r:
+                      chain.append((cur, r["error"]))
+                      return chain, r
+                  chain.append((cur, r["status"]))
+                  loc = hget(r["headers"], "Location")
+                  if r["status"] in (301, 302, 303, 307, 308) and loc:
+                      cur = urljoin(cur, loc[0])
+                      continue
+                  return chain, r
+              return chain, r
+
+
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.comments, self.forms, self.scripts, self.metas = [], [], [], {}
+                  self._form = None
+
+              def handle_comment(self, data):
+                  d = data.strip()
+                  if d:
+                      self.comments.append(d[:160])
+
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "form":
+                      self._form = {"action": a.get("action", ""), "method": (a.get("method") or "GET").upper(), "inputs": []}
+                      self.forms.append(self._form)
+                  elif tag in ("input", "textarea", "select") and self._form is not None:
+                      self._form["inputs"].append({"name": a.get("name", ""), "type": a.get("type", tag),
+                                                   "autocomplete": a.get("autocomplete", "")})
+                  elif tag == "script" and a.get("src"):
+                      self.scripts.append({"src": a["src"], "integrity": bool(a.get("integrity"))})
+                  elif tag == "meta" and a.get("name"):
+                      self.metas[a["name"].lower()] = a.get("content", "")
+
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self._form = None
+
+
+          def main():
+              target = sys.argv[1].rstrip("/") + "/"
+              outdir = Path(sys.argv[2])
+              outdir.mkdir(parents=True, exist_ok=True)
+              u = urlparse(target)
+              origin = f"{u.scheme}://{u.netloc}"
+
+              # M1 - reachability + redirect chain
+              chain, final = follow(target)
+              if "error" in final:
+                  add("M1", "Target reachable", "FAIL", final["error"])
+                  return finish(target, outdir, {})
+              add("M1", "Redirect chain", "INFO", " -> ".join(f"{c[0]} [{c[1]}]" for c in chain))
+              fu = urlparse(chain[-1][0])
+              hdrs = final["headers"]
+              body = final["body"].decode("utf-8", "replace")
+              https_final = fu.scheme == "https"
+
+              # M2 - security headers
+              csp = hget(hdrs, "Content-Security-Policy")
+              xfo = hget(hdrs, "X-Frame-Options")
+              checks = [
+                  ("Content-Security-Policy", bool(csp)),
+                  ("X-Frame-Options", bool(xfo)),
+                  ("X-Content-Type-Options", any("nosniff" in v.lower() for v in hget(hdrs, "X-Content-Type-Options"))),
+                  ("Strict-Transport-Security", bool(hget(hdrs, "Strict-Transport-Security"))),
+                  ("Referrer-Policy", bool(hget(hdrs, "Referrer-Policy"))),
+                  ("Permissions-Policy", bool(hget(hdrs, "Permissions-Policy"))),
+              ]
+              for name, ok in checks:
+                  if name == "Strict-Transport-Security" and not https_final:
+                      add("M2", f"Header {name}", "FAIL", "Site is served over plain HTTP, so HSTS cannot apply.")
+                  else:
+                      add("M2", f"Header {name}", "PASS" if ok else "FAIL",
+                          "; ".join(hget(hdrs, name)) if ok else "Header not present in response.")
+
+              # M3 - clickjacking (header-based verdict; screenshots.py adds the visual iframe test)
+              framed_ok = bool(xfo) or any("frame-ancestors" in v.lower() for v in csp)
+              add("M3", "Clickjacking protection (X-Frame-Options / CSP frame-ancestors)",
+                  "PASS" if framed_ok else "FAIL",
+                  "Framing restricted." if framed_ok else "Page can be embedded in a third-party iframe (see screenshot 02).")
+
+              # M4 - information disclosure headers
+              for h in ("Server", "X-Powered-By", "X-AspNet-Version", "X-Generator", "Via"):
+                  v = hget(hdrs, h)
+                  if v:
+                      add("M4", f"Header {h} discloses technology", "WARN", "; ".join(v))
+
+              # M5 - cookies
+              cookies = hget(hdrs, "Set-Cookie")
+              if not cookies:
+                  add("M5", "Cookies set on first response", "INFO", "No Set-Cookie header on the landing page.")
+              for c in cookies:
+                  low = c.lower()
+                  flags = {"Secure": "secure" in low, "HttpOnly": "httponly" in low, "SameSite": "samesite" in low}
+                  missing = [k for k, v in flags.items() if not v]
+                  add("M5", f"Cookie {c.split('=')[0]}", "FAIL" if missing else "PASS",
+                      ("Missing flags: " + ", ".join(missing)) if missing else "Secure, HttpOnly and SameSite present.")
+
+              # M6 - transport security
+              if u.scheme == "http":
+                  hu = f"https://{u.netloc}/"
+                  r = fetch(hu)
+                  add("M6", "HTTPS available", "FAIL" if "error" in r else "PASS",
+                      r["error"] if "error" in r else f"HTTPS answered with status {r['status']}.")
+                  add("M6", "Landing page served over HTTPS", "PASS" if https_final else "FAIL",
+                      "Final URL: " + chain[-1][0])
+              if https_final:
+                  try:
+                      ctx = ssl.create_default_context()
+                      with socket.create_connection((fu.hostname, fu.port or 443), timeout=TIMEOUT) as s:
+                          with ctx.wrap_socket(s, server_hostname=fu.hostname) as t:
+                              cert = t.getpeercert()
+                              exp = datetime.datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
+                              days = (exp - datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)).days
+                              add("M6", "TLS handshake", "PASS", f"{t.version()}, cipher {t.cipher()[0]}; certificate valid, "
+                                  f"expires {exp:%Y-%m-%d} ({days} days)")
+                  except Exception as e:  # noqa: BLE001
+                      add("M6", "TLS handshake", "FAIL", f"{type(e).__name__}: {e}")
+
+              # M7 - HTTP methods
+              r = fetch(origin + "/", "OPTIONS")
+              if "error" not in r:
+                  allow = hget(r["headers"], "Allow")
+                  add("M7", "OPTIONS / (allowed methods)", "INFO", "; ".join(allow) if allow else f"status {r['status']}, no Allow header")
+              r = fetch(origin + "/", "TRACE")
+              if "error" not in r:
+                  add("M7", "TRACE method", "FAIL" if r["status"] == 200 else "PASS", f"status {r['status']}")
+
+              # M8 - well-known files
+              for p in ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt"):
+                  r = fetch(origin + p)
+                  if "error" in r:
+                      add("M8", p, "INFO", r["error"])
+                      continue
+                  txt = r["body"].decode("utf-8", "replace")
+                  if r["status"] == 200 and p == "/robots.txt":
+                      dis = [l for l in txt.splitlines() if l.lower().startswith("disallow") and l.split(":", 1)[-1].strip() not in ("", "/")]
+                      add("M8", p, "WARN" if dis else "INFO", ("Disallow entries reveal paths: " + ", ".join(l.split(":", 1)[1].strip() for l in dis[:15])) if dis else "Present, no sensitive-looking entries.")
+                  else:
+                      add("M8", p, "INFO", f"status {r['status']}")
+
+              # M9 - small sensitive-path probe (status only)
+              for p in ("/admin/", "/backup/", "/.git/HEAD", "/.env", "/phpinfo.php", "/server-status", "/images/", "/downloads/"):
+                  r = fetch(origin + p)
+                  if "error" in r:
+                      continue
+                  t = r["body"].decode("utf-8", "replace")
+                  listing = any(k in t for k in ("Index of /", "Directory listing for", "Parent Directory"))
+                  bad = r["status"] == 200 and (listing or p in ("/.git/HEAD", "/.env", "/phpinfo.php", "/server-status"))
+                  add("M9", f"Path {p}", "FAIL" if bad else "INFO",
+                      f"status {r['status']}" + (" - DIRECTORY LISTING ENABLED" if listing and r["status"] == 200 else ""))
+
+              # M10 - HTML review
+              pg = Page()
+              try:
+                  pg.feed(body)
+              except Exception:  # noqa: BLE001
+                  pass
+              if pg.comments:
+                  add("M10", "HTML comments left in page source", "WARN", " | ".join(pg.comments[:5]))
+              if pg.metas.get("generator"):
+                  add("M10", "Generator meta tag discloses software", "WARN", pg.metas["generator"])
+              ext = [s for s in pg.scripts if urlparse(urljoin(chain[-1][0], s["src"])).netloc not in ("", fu.netloc) and not s["integrity"]]
+              if ext:
+                  add("M10", "External scripts without Subresource Integrity", "WARN", ", ".join(s["src"] for s in ext[:5]))
+              if https_final and re.search(r"""(?:src|href)=["']http://""", body, re.I):
+                  add("M10", "Mixed content (http:// resources on an https page)", "FAIL", "Found http:// src/href references.")
+              for i, f in enumerate(pg.forms, 1):
+                  names = [x["name"].lower() for x in f["inputs"]]
+                  has_pw = any(x["type"] == "password" for x in f["inputs"])
+                  has_csrf = any(("csrf" in n or "token" in n or "nonce" in n) for n in names)
+                  act = urljoin(chain[-1][0], f["action"]) if f["action"] else chain[-1][0]
+                  notes = []
+                  if f["method"] == "POST" and not has_csrf:
+                      notes.append("POST form without an obvious anti-CSRF token")
+                  if has_pw and urlparse(act).scheme == "http":
+                      notes.append("password field submitted over HTTP")
+                  if has_pw and not any(x["autocomplete"] in ("off", "new-password", "current-password") for x in f["inputs"] if x["type"] == "password"):
+                      notes.append("password field without autocomplete hint")
+                  add("M10", f"Form #{i} ({f['method']} {act})", "WARN" if notes else "INFO",
+                      "; ".join(notes) if notes else f"{len(f['inputs'])} inputs")
+              if not pg.forms:
+                  add("M10", "Forms on landing page", "INFO", "None found.")
+
+              finish(target, outdir, {"redirect_chain": chain, "clickjacking_protected": framed_ok})
+
+
+          def finish(target, outdir, extra):
+              meta = {"target": target, "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                      **{k: v for k, v in extra.items()}}
+              (outdir / "manual-checks.json").write_text(json.dumps({"meta": meta, "results": results}, indent=2, default=str))
+              icon = {"PASS": "PASS", "FAIL": "FAIL", "WARN": "WARN", "INFO": "INFO"}
+              md = [f"# Manual security checks - {target}", "", f"Generated (UTC): {meta['generated_utc']}", "",
+                    "| ID | Check | Result | Detail |", "|---|---|---|---|"]
+              for r in results:
+                  md.append(f"| {r['id']} | {r['title']} | {icon[r['status']]} | {r['detail'].replace('|', '/')} |")
+              (outdir / "manual-checks.md").write_text("\n".join(md) + "\n")
+              colour = {"PASS": "#1a7f37", "FAIL": "#cf222e", "WARN": "#9a6700", "INFO": "#57606a"}
+              rows = "".join(
+                  f"<tr><td>{html.escape(r['id'])}</td><td>{html.escape(r['title'])}</td>"
+                  f"<td style='color:{colour[r['status']]};font-weight:700'>{r['status']}</td><td>{html.escape(r['detail'])}</td></tr>"
+                  for r in results)
+              (outdir / "manual-checks.html").write_text(
+                  "<!doctype html><meta charset=utf-8><title>Manual checks</title><style>"
+                  "body{font:14px system-ui,sans-serif;margin:24px;color:#1f2328}table{border-collapse:collapse;width:100%}"
+                  "td,th{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}</style>"
+                  f"<h2>Manual security checks</h2><p>Target: <b>{html.escape(target)}</b> &middot; {meta['generated_utc']} UTC</p>"
+                  f"<table><tr><th>ID</th><th>Check</th><th>Result</th><th>Detail</th></tr>{rows}</table>")
+              for r in results:
+                  print(f"[{r['status']}] {r['id']} {r['title']}: {r['detail'][:140]}")
+
+
+          if __name__ == "__main__":
+              main()
+          PY1EOF
+          cat > scripts/screenshots.py <<'PY2EOF'
+          #!/usr/bin/env python3
+          """Capture screenshot evidence with headless Chromium.
+
+          Usage: screenshots.py <target-url> <evidence-dir> <zap-report-html>
+          Produces evidence/screenshots/01..05 PNG files and evidence/clickjack-test.html
+          """
+          import sys
+          from pathlib import Path
+
+          from playwright.sync_api import sync_playwright
+
+          target, evidence, report = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          shots = evidence / "screenshots"
+          shots.mkdir(parents=True, exist_ok=True)
+
+          clickjack = evidence / "clickjack-test.html"
+          clickjack.write_text(f"""<!doctype html><meta charset=utf-8><title>Clickjacking test</title>
+          <body style="font-family:system-ui;margin:20px">
+          <h3>Clickjacking test page (attacker-controlled page)</h3>
+          <p>Target <code>{target}</code> is loaded inside an &lt;iframe&gt;. If the target page renders below, it can be framed
+          (no X-Frame-Options / frame-ancestors protection). If the frame is blank or shows a refusal, framing is blocked.</p>
+          <iframe src="{target}" width="1100" height="520" style="border:3px solid #cf222e"></iframe>
+          </body>""")
+
+
+          def run(name, fn):
+              try:
+                  fn()
+                  print("ok  ", name)
+              except Exception as e:  # noqa: BLE001
+                  print("FAIL", name, type(e).__name__, str(e)[:200])
+
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              ctx = browser.new_context(viewport={"width": 1366, "height": 900}, ignore_https_errors=True)
+              page = ctx.new_page()
+
+              def s1():
+                  page.goto(target, wait_until="load", timeout=45000)
+                  page.screenshot(path=str(shots / "01-target-homepage.png"))
+
+              def s2():
+                  page.goto(clickjack.resolve().as_uri(), wait_until="load", timeout=45000)
+                  page.wait_for_timeout(4000)
+                  page.screenshot(path=str(shots / "02-clickjacking-iframe-test.png"), full_page=True)
+
+              def s3():
+                  page.goto((evidence / "manual-checks.html").resolve().as_uri())
+                  page.screenshot(path=str(shots / "03-manual-checks.png"), full_page=True)
+
+              def s4():
+                  page.goto(report.resolve().as_uri(), wait_until="load")
+                  page.screenshot(path=str(shots / "04-zap-report-summary.png"), full_page=False)
+                  page.screenshot(path=str(shots / "05-zap-report-full.png"), full_page=True)
+
+              for n, f in (("homepage", s1), ("clickjacking", s2), ("manual-checks", s3), ("zap-report", s4)):
+                  run(n, f)
+              browser.close()
+          PY2EOF
+          cat > scripts/build_evidence.py <<'PY3EOF'
+          #!/usr/bin/env python3
+          """Turn ZAP's JSON report into report-ready tables (Assignment Parts 3.5, 4, 5).
+
+          Usage: build_evidence.py <report_json.json> <evidence-dir> [github-step-summary-file]
+          Writes: findings.csv, findings-summary.md, risk-distribution.png (if matplotlib is installed)
+          """
+          import csv
+          import html
+          import json
+          import re
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          RISK = {"3": "High", "2": "Medium", "1": "Low", "0": "Informational"}
+          CONF = {"4": "User Confirmed", "3": "High", "2": "Medium", "1": "Low", "0": "False Positive"}
+
+
+          def clean(s, limit=None):
+              s = re.sub(r"<[^>]+>", " ", s or "")
+              s = html.unescape(re.sub(r"\s+", " ", s)).strip()
+              return s[:limit] + "..." if limit and len(s) > limit else s
+
+
+          def main():
+              report = json.loads(Path(sys.argv[1]).read_text())
+              out = Path(sys.argv[2])
+              out.mkdir(parents=True, exist_ok=True)
+              summary_file = sys.argv[3] if len(sys.argv) > 3 else None
+
+              findings = []
+              for site in report.get("site", []):
+                  for a in site.get("alerts", []):
+                      inst = a.get("instances", [])
+                      first = inst[0] if inst else {}
+                      findings.append({
+                          "site": site.get("@name", ""),
+                          "name": a.get("name") or a.get("alert", ""),
+                          "risk": RISK.get(str(a.get("riskcode")), "?"),
+                          "riskcode": int(a.get("riskcode", 0)),
+                          "confidence": CONF.get(str(a.get("confidence")), a.get("confidence", "")),
+                          "cwe": a.get("cweid", ""),
+                          "wasc": a.get("wascid", ""),
+                          "plugin": a.get("pluginid", ""),
+                          "count": int(a.get("count", len(inst) or 0)),
+                          "example_url": first.get("uri", ""),
+                          "method": first.get("method", ""),
+                          "param": first.get("param", ""),
+                          "evidence": clean(first.get("evidence", ""), 200),
+                          "description": clean(a.get("desc")),
+                          "solution": clean(a.get("solution")),
+                          "reference": clean(a.get("reference")),
+                      })
+              findings.sort(key=lambda f: (-f["riskcode"], -f["count"], f["name"]))
+
+              with open(out / "findings.csv", "w", newline="") as fh:
+                  w = csv.DictWriter(fh, fieldnames=list(findings[0].keys()) if findings else ["name"])
+                  w.writeheader()
+                  w.writerows(findings)
+
+              counts = Counter(f["risk"] for f in findings)
+              md = ["# ZAP findings summary", "",
+                    f"ZAP version: {report.get('@version', '?')} | generated: {report.get('@generated', '?')}",
+                    f"Targets: {', '.join(sorted({f['site'] for f in findings})) or 'n/a'}", "",
+                    "## Alerts by risk", "", "| Risk | Alert types |", "|---|---|"]
+              for r in ("High", "Medium", "Low", "Informational"):
+                  md.append(f"| {r} | {counts.get(r, 0)} |")
+              md += ["", f"Total alert types: **{len(findings)}**", "",
+                     "## All alerts", "", "| # | Alert | Risk | Confidence | CWE | Instances | Example URL |", "|---|---|---|---|---|---|---|"]
+              for i, f in enumerate(findings, 1):
+                  md.append(f"| {i} | {f['name']} | {f['risk']} | {f['confidence']} | {f['cwe']} | {f['count']} | {f['example_url']} |")
+
+              real = [f for f in findings if f["riskcode"] >= 1 and f["confidence"] != "False Positive"]
+              md += ["", f"## Report candidates (Low risk and above): {len(real)}",
+                     "The assignment needs at least 5 real vulnerabilities. Review each one for false positives before using it.", ""]
+              for i, f in enumerate(real, 1):
+                  md += [f"### F{i}. {f['name']}", "",
+                         f"- **Risk / confidence:** {f['risk']} / {f['confidence']}",
+                         f"- **CWE / WASC:** {f['cwe']} / {f['wasc']}   |   **ZAP rule:** {f['plugin']}",
+                         f"- **Instances:** {f['count']}   |   **Example:** `{f['method']} {f['example_url']}`"
+                         + (f"  (param `{f['param']}`)" if f["param"] else ""),
+                         f"- **Evidence:** {f['evidence'] or 'n/a'}",
+                         f"- **What ZAP says:** {f['description']}",
+                         f"- **Recommended fix (ZAP):** {f['solution']}", ""]
+              (out / "findings-summary.md").write_text("\n".join(md) + "\n")
+
+              try:
+                  import matplotlib
+                  matplotlib.use("Agg")
+                  import matplotlib.pyplot as plt
+                  labels = ["High", "Medium", "Low", "Informational"]
+                  colors = ["#cf222e", "#d4a72c", "#0969da", "#8c959f"]
+                  fig, ax = plt.subplots(figsize=(6, 3.4), dpi=160)
+                  vals = [counts.get(l, 0) for l in labels]
+                  bars = ax.bar(labels, vals, color=colors)
+                  ax.bar_label(bars)
+                  ax.set_ylabel("Alert types")
+                  ax.set_title("ZAP alerts by risk level")
+                  for s in ("top", "right"):
+                      ax.spines[s].set_visible(False)
+                  fig.tight_layout()
+                  fig.savefig(out / "risk-distribution.png")
+              except Exception as e:  # noqa: BLE001
+                  print("chart skipped:", e)
+
+              if summary_file:
+                  with open(summary_file, "a") as fh:
+                      fh.write("## ZAP assessment\n\n| Risk | Alert types |\n|---|---|\n")
+                      for r in ("High", "Medium", "Low", "Informational"):
+                          fh.write(f"| {r} | {counts.get(r, 0)} |\n")
+                      fh.write("\nDownload the **zap-evidence** artifact for the full bundle.\n\n")
+                      fh.write("| Alert | Risk | Instances |\n|---|---|---|\n")
+                      for f in findings[:25]:
+                          fh.write(f"| {f['name']} | {f['risk']} | {f['count']} |\n")
+              print(f"{len(findings)} alert types; {len(real)} report candidates")
+
+
+          if __name__ == "__main__":
+              main()
+          PY3EOF
+
+      # ------------------------------------------------------------------
+      # Part 2: target selection + permission guard
+      # ------------------------------------------------------------------
+      - name: "Part 2 - Resolve and record target"
+        run: |
+          MODE="$TARGET_MODE"; URL_INPUT="$TARGET_URL"; AUTH="$AUTHORIZED"
+          chmod 777 zap-out
+          if [ "$MODE" = "juice-shop" ]; then
+            TARGET="http://localhost:3000"
+            BASIS="Self-hosted OWASP Juice Shop container started inside the CI runner (intentionally vulnerable training app; no third party involved)."
+          else
+            TARGET="$URL_INPUT"
+            BASIS="Public URL. Authorization confirmed by the student: $AUTH. See TARGET_AUTHORIZATION.md."
+            if [ "$AUTH" != "yes" ]; then
+              echo "::error::Set CFG_AUTHORIZED (or the form field) to yes only if you have permission to test $TARGET (assignment rule: ethical hacking only)."
+              exit 1
+            fi
+          fi
+          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+          {
+            echo "# Part 2 - Target documentation"
+            echo
+            echo "- **Target URL:** $TARGET"
+            echo "- **Mode:** $MODE"
+            echo "- **Basis for testing:** $BASIS"
+            echo "- **Date (UTC):** $(date -u +'%Y-%m-%d %H:%M:%S')"
+            echo "- **Triggered by:** $GITHUB_ACTOR  |  **Run:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } | tee evidence/00-target.md
+
+      - name: Start lab target (juice-shop mode only)
+        if: ${{ env.TARGET_MODE == 'juice-shop' }}
+        run: |
+          docker run -d --name lab -p 3000:3000 bkimminich/juice-shop
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:3000 >/dev/null && echo "lab is up" && exit 0
+            sleep 2
+          done
+          echo "::error::lab target did not start"; docker logs lab; exit 1
+
+      # ------------------------------------------------------------------
+      # Part 1 + 3.1 + 3.2: install / launch / configure evidence
+      # ------------------------------------------------------------------
+      - name: "Part 1 / 3.1 - Install and launch ZAP (version evidence)"
+        run: |
+          {
+            echo "=== Runner ==="; uname -a; lsb_release -d 2>/dev/null || true
+            echo; echo "=== Pull official ZAP image (Part 1.1: install from official source) ==="
+            docker pull "$ZAP_IMAGE"
+            echo; echo "=== Image digest ==="; docker image inspect "$ZAP_IMAGE" --format '{{index .RepoDigests 0}}'
+            echo; echo "=== Launch ZAP and print version (Part 3.1) ==="
+            docker run --rm "$ZAP_IMAGE" zap.sh -version
+            echo; echo "=== ZAP command-line options (Part 1.2: familiarise with functionality) ==="
+            docker run --rm "$ZAP_IMAGE" zap-full-scan.py -h 2>&1 | head -60 || true
+          } 2>&1 | tee evidence/01-zap-setup.log
+
+      - name: "Part 3.2 - Configure ZAP for the target (config is the evidence)"
+        run: |
+          if [ "$SCAN_TYPE" = "full" ]; then
+            echo 'SCRIPT=zap-full-scan.py'   >> "$GITHUB_ENV"
+            echo 'EXTRA=-a -j -m 5 -T 60'    >> "$GITHUB_ENV"
+          else
+            echo 'SCRIPT=zap-baseline.py'    >> "$GITHUB_ENV"
+            echo 'EXTRA=-a -j -m 3'          >> "$GITHUB_ENV"
+          fi
+          {
+            echo "# Part 3.2 - ZAP configuration"
+            echo "Target        : $TARGET"
+            echo "Scan script   : $( [ "$SCAN_TYPE" = full ] && echo zap-full-scan.py || echo zap-baseline.py )"
+            echo "Options       : $( [ "$SCAN_TYPE" = full ] && echo '-a -j -m 5 -T 60' || echo '-a -j -m 3' )"
+            echo "  -a  include alpha-status rules"
+            echo "  -j  use the AJAX spider (modern JavaScript apps) in addition to the traditional spider"
+            echo "  -m  max minutes for the spider"
+            echo "  -T  max minutes for the whole scan (full scan only)"
+            echo "Reports       : HTML, JSON, Markdown, XML"
+          } | tee evidence/02-zap-config.txt
+
+      # ------------------------------------------------------------------
+      # Part 3.3: automated scan
+      # ------------------------------------------------------------------
+      - name: "Part 3.3 - Automated ZAP scan"
+        run: |
+          set +e
+          docker run --rm --network host -v "$PWD/zap-out:/zap/wrk:rw" "$ZAP_IMAGE" \
+            $SCRIPT -t "$TARGET" $EXTRA \
+            -r report_html.html -J report_json.json -w report_md.md -x report_xml.xml \
+            2>&1 | tee evidence/03-zap-scan-console.log
+          echo "ZAP exit code: ${PIPESTATUS[0]} (0=clean, 1=failures, 2=warnings, 3=error)" | tee -a evidence/03-zap-scan-console.log
+          set -e
+          ls -la zap-out
+          test -s zap-out/report_json.json   # fail the job if ZAP produced no report
+
+      # ------------------------------------------------------------------
+      # Part 3.4: manual assessment (scripted, non-intrusive)
+      # ------------------------------------------------------------------
+      - name: "Part 3.4 - Manual security checks"
+        run: python3 scripts/manual_checks.py "$TARGET" evidence
+
+      - name: Install Playwright
+        run: |
+          python3 -m pip install --quiet playwright matplotlib
+          python3 -m playwright install --with-deps chromium
+
+      - name: "Part 3.4 / 3.5 - Screenshots (site, clickjacking test, headers, ZAP report)"
+        run: python3 scripts/screenshots.py "$TARGET" evidence zap-out/report_html.html
+
+      # ------------------------------------------------------------------
+      # Part 3.5 / 4: findings tables
+      # ------------------------------------------------------------------
+      - name: "Part 3.5 / 4 - Build findings summary"
+        run: python3 scripts/build_evidence.py zap-out/report_json.json evidence "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------
+      # Optional: ZAP desktop GUI evidence (Part 1 / 3.1 / 3.2) - experimental
+      # ------------------------------------------------------------------
+      - name: "[optional] Install GUI dependencies"
+        if: ${{ env.DESKTOP == 'true' }}
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool imagemagick
+          curl -fsSL -o zap.tgz "https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_DESKTOP_VERSION}/ZAP_${ZAP_DESKTOP_VERSION}_Linux.tar.gz"
+          mkdir -p "$RUNNER_TEMP/zapdesk" && tar -xzf zap.tgz -C "$RUNNER_TEMP/zapdesk" --strip-components=1
+          ls "$RUNNER_TEMP/zapdesk" | tee evidence/04-zap-desktop-install-listing.txt
+
+      - name: "[optional] Launch ZAP desktop and screenshot it"
+        if: ${{ env.DESKTOP == 'true' }}
+        continue-on-error: true
+        run: |
+          mkdir -p evidence/screenshots
+          Xvfb :99 -screen 0 1600x900x24 &
+          sleep 3
+          export DISPLAY=:99
+          "$RUNNER_TEMP/zapdesk/zap.sh" -silent -newsession "$RUNNER_TEMP/gui.session" -config api.disablekey=true > evidence/04-zap-desktop.log 2>&1 &
+          for i in $(seq 1 90); do
+            curl -fs http://127.0.0.1:8080/JSON/core/view/version/ >/dev/null && break
+            sleep 2
+          done
+          sleep 15
+          xdotool key Escape; sleep 1; xdotool key Escape; sleep 2
+          import -window root evidence/screenshots/10-zap-desktop-main-window.png
+          # point ZAP at the target (appears in the Sites tree) and spider it
+          curl -fs "http://127.0.0.1:8080/JSON/core/action/accessUrl/?url=$TARGET" >/dev/null || true
+          curl -fs "http://127.0.0.1:8080/JSON/spider/action/scan/?url=$TARGET&maxChildren=20" >/dev/null || true
+          sleep 60
+          import -window root evidence/screenshots/11-zap-desktop-target-sites-tree.png
+
+      # ------------------------------------------------------------------
+      # Publish everything
+      # ------------------------------------------------------------------
+      - name: Upload evidence bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-evidence
+          path: |
+            evidence/
+            zap-out/
+          retention-days: 30
